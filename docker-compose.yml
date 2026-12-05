@@ -1,7 +1,7 @@
 services:
   web:
     build: .
-    image: archive-screen-ranking:1.0.0
+    image: archive-screen-ranking:1.1.0
     container_name: archive-screen-ranking
     ports:
       - "8000:8000"

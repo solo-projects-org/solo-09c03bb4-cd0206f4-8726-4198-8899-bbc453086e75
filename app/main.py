@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 from contextlib import asynccontextmanager
 
@@ -14,6 +15,13 @@ from .models import BatchIn, ReplacementIn, normalize_batch, validate_order
 from .ranking import RankingError, count_hits, simulate, solve_bounds
 
 DB_PATH = os.environ.get("ARCHIVE_DB_PATH", "/data/archive.db")
+
+# 入库核对状态码 -> 档案员可读中文标签
+RECONCILE_STATUS_LABELS = {
+    "confirmed": "确认均已入库",
+    "pending": "待核",
+    "not_intaken": "未入库",
+}
 
 _write_lock = threading.Lock()
 _conn: db.sqlite3.Connection | None = None
@@ -31,7 +39,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="档案首屏命中核算服务",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "基于仅含候选档号与整数分的旧检索证据，核算某分馆档案在首屏"
         "出现查询次数的最小/最大界，并支持按台账整批换报入库顺序。"
@@ -203,11 +211,38 @@ def get_batch(batch_id: str) -> dict:
                 ),
                 "source": a["source"],
                 "note": a["note"],
+                # 成功记录关联的实际入库版号；旧库历史成功记录为 null
+                "evidence_version": a["evidence_version"],
                 "created_at": a["created_at"],
             }
             for a in db.list_attempts(_conn, batch_id)
         ],
+        # 旧成功记录（未关联版号）的入库核对分组结论；结论冻结，
+        # 重报相同内容也不会改变
+        "intake_reconciliation": _reconciliation_payload(batch_id),
     }
+
+
+def _reconciliation_payload(batch_id: str) -> list[dict]:
+    """执行（或读取已冻结的）旧成功记录入库核对，组装接口载荷。"""
+    with _write_lock:
+        groups = db.reconcile_legacy_attempts(_conn, batch_id)
+    payload = []
+    for g in groups:
+        payload.append(
+            {
+                "group_key": g["group_key"],
+                "submitted_order": g["submitted_order"],
+                "source": g["source"],
+                "note": g["note"],
+                "record_count": g["record_count"],
+                "status": g["status"],
+                "status_label": RECONCILE_STATUS_LABELS[g["status"]],
+                "matched_versions": g["matched_versions"],
+                "intake_copies": g["intake_copies"],
+            }
+        )
+    return payload
 
 
 @app.post("/batches/{batch_id}/replacement")
@@ -216,6 +251,11 @@ def replace_evidence(batch_id: str, payload: ReplacementIn) -> JSONResponse:
 
     顺序必须是本批全部涉及档号的无重复全排列；冲突（缺号、多号、重号）
     则退回：登记尝试、保留原生效证据，按原证据出数，HTTP 409 返回。
+
+    顺序通过校验后，成功尝试记录（带实际入库版号）、证据版本切换与该版
+    exact 核算在**同一个事务**内提交：只有整笔提交成功才返回成功；写入
+    失败则整体回滚，不留“声称成功”的记录，HTTP 500 仍按上次生效证据
+    出数。
     """
     row = db.get_batch_row(_conn, batch_id)
     if row is None:
@@ -250,10 +290,24 @@ def replace_evidence(batch_id: str, payload: ReplacementIn) -> JSONResponse:
     per_query = simulate(queries, order, screen_size, branch_docs)
     reason = "换报顺序通过校验，已切换为新生效证据"
 
-    with _write_lock:
-        new_version = db.apply_replacement(
-            _conn, batch_id, order, exact, per_query,
-            payload.source, payload.note, reason,
+    try:
+        with _write_lock:
+            attempt_id, new_version = db.apply_replacement(
+                _conn, batch_id, order, exact, per_query,
+                payload.source, payload.note, reason,
+            )
+    except sqlite3.Error as exc:
+        # 整笔事务已回滚：不产生成功记录、不切换生效证据，
+        # 仍按上次生效证据出数
+        return JSONResponse(
+            status_code=500,
+            content={
+                "accepted": False,
+                "batch_id": batch_id,
+                "reason": f"换报写入失败，事务已整体回滚：{exc}",
+                "rollback": "写入失败，生效证据保持不变，以下仍按上次生效证据出数",
+                "effective_result": _effective_result(batch_id, branch_docs),
+            },
         )
 
     return JSONResponse(
@@ -261,6 +315,10 @@ def replace_evidence(batch_id: str, payload: ReplacementIn) -> JSONResponse:
         content={
             "accepted": True,
             "batch_id": batch_id,
+            # 成功尝试记录 id 与其关联的实际入库版号：尝试记录、证据、
+            # 该版核算已在同一事务内提交
+            "attempt_id": attempt_id,
+            "evidence_version": new_version,
             "effective_evidence": {
                 "version": new_version,
                 "kind": "replacement",

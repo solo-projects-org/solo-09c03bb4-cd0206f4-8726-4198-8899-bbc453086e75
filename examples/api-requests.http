@@ -62,7 +62,9 @@ curl -s "$BASE/batches/$BATCH" | jq .
 
 # ---------------------------------------------------------------------------
 # 3. 换报成功：提交台账查到的完整入库顺序（必须是全部涉及档号的全排列）
-#    服务按该顺序做确定性复算，原子切换生效证据，返回 exact 命中次数
+#    服务按该顺序做确定性复算，原子切换生效证据，返回 exact 命中次数。
+#    成功尝试记录、证据版本、该版核算在同一事务内提交；
+#    响应中 evidence_version 即实际入库版号，attempt_id 为关联的尝试记录。
 # ---------------------------------------------------------------------------
 curl -s -X POST "$BASE/batches/$BATCH/replacement" \
   -H "Content-Type: application/json" \
@@ -71,6 +73,7 @@ curl -s -X POST "$BASE/batches/$BATCH/replacement" \
     "source": "2026年台账",
     "note": "档案员整批换报"
   }' | jq .
+# 期望：200，accepted=true，attempt_id/evidence_version（首版换报为 2）
 
 # ---------------------------------------------------------------------------
 # 4. 换报冲突：缺号/多号/重号 -> HTTP 409，登记尝试后退回，
@@ -81,6 +84,7 @@ curl -s -i -X POST "$BASE/batches/$BATCH/replacement" \
   -d '{"intake_order": ["A", "B", "C", "Z"]}'
 
 # 再次读回：生效证据仍是换报成功的那一版，冲突只留在 replacement_attempts
+# （每条尝试含 evidence_version：成功记录关联实际入库版号，退回记录为 null）
 curl -s "$BASE/batches/$BATCH" | jq \
   '.effective_evidence, .evidence_history, .replacement_attempts'
 
@@ -94,3 +98,51 @@ curl -s -i -X POST "$BASE/batches/dry-run" \
     "branch_doc_ids": ["X"],
     "queries": [{"candidates": [{"doc_id": "A", "score": 1}]}]
   }'
+
+# ---------------------------------------------------------------------------
+# 6. 换报写入失败（磁盘/数据库错误）：HTTP 500
+#    整笔事务回滚——不产生 accepted=true 的尝试记录、不切换生效证据，
+#    响应中 effective_result 仍按【上次生效证据】出数，故障解除后可重报。
+#    正常环境无法用 curl 直接制造该错误，响应体形如：
+#    {
+#      "accepted": false,
+#      "batch_id": "...",
+#      "reason": "换报写入失败，事务已整体回滚：...",
+#      "rollback": "写入失败，生效证据保持不变，以下仍按上次生效证据出数",
+#      "effective_result": {"version": 2, "kind": "replacement",
+#                           "computations": [{"bound": "exact", ...}]}
+#    }
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# 7. 旧 SQLite 卷：启动即增量迁移，原记录/原字段保留，直接可查可换报。
+#    批次详情新增 intake_reconciliation：对旧成功记录（evidence_version
+#    为 null）按入库顺序+来源+备注归组，与本批未关联成功记录的已入库
+#    换报版本核对。下面 LEGACY_BATCH 取自旧卷中的批次号。
+# ---------------------------------------------------------------------------
+LEGACY_BATCH=legacybatch01
+curl -s "$BASE/batches/$LEGACY_BATCH" | jq '{
+  effective_evidence,
+  replacement_attempts,
+  intake_reconciliation
+}'
+# 三种核对结论（status / status_label）：
+#   not_intaken 未入库        ：matched_versions=[], intake_copies=0
+#   confirmed   确认均已入库   ：记录数 == 匹配版数
+#   pending     待核          ：只匹配一部分，列出 matched_versions 与
+#                              intake_copies，供档案员查台账
+
+# ---------------------------------------------------------------------------
+# 8. 重报相同内容：新成功记录在单事务内关联实际入库版号（此处为 v6），
+#    旧组核对结论保持冻结，不随重报改变。
+# ---------------------------------------------------------------------------
+curl -s -X POST "$BASE/batches/$LEGACY_BATCH/replacement" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "intake_order": ["D", "C", "B", "A"],
+    "source": "2026年台账",
+    "note": "整批换报"
+  }' | jq '{accepted, evidence_version, effective_evidence}'
+
+# 再查一次：intake_reconciliation 与首次核对完全一致（已冻结）
+curl -s "$BASE/batches/$LEGACY_BATCH" | jq '.intake_reconciliation'
